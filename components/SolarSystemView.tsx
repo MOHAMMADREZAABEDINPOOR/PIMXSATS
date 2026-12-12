@@ -5,8 +5,12 @@
 // ephemeris details). Radial distances are compressed for browsability;
 // angular positions are astronomically correct.
 //
-// Labels are hidden by default: hovering a body shows its name, clicking it
-// opens the details panel.
+// Ultra-HD Planet & Solar Pipeline (v4):
+// - 96x64 high-res spheres, 16x anisotropic sRGB texture filtering, micro-relief bump maps
+// - Accurate axial tilts & sun-aware volumetric GLSL Fresnel atmospheric limb scattering
+// - Procedural multi-band GLSL Saturn & Uranus rings with Cassini/Encke gaps & real planet shadows
+// - Animated GLSL solar photosphere granulation + dual volumetric corona shells
+// - Lightweight Main Asteroid Belt & Kuiper Belt point-cloud fields
 
 import { useFrame, useLoader, ThreeEvent } from '@react-three/fiber';
 import { Line, Html } from '@react-three/drei';
@@ -36,12 +40,247 @@ const DAY_HOURS: Record<string, number> = {
   Jupiter: 9.93, Saturn: 10.66, Uranus: -17.24, Neptune: 16.11,
 };
 
+interface PlanetVisualProfile {
+  tiltDeg: number;
+  roughness: number;
+  metalness: number;
+  bumpScale: number;
+  atmoColor?: string;
+  atmoIntensity?: number;
+  atmoPower?: number;
+  atmoScale?: number;
+  ringStyle?: 'saturn' | 'uranus';
+}
+
+const PLANET_VISUALS: Record<string, PlanetVisualProfile> = {
+  Mercury: { tiltDeg: 0.03, roughness: 0.94, metalness: 0.06, bumpScale: 0.0018 },
+  Venus: {
+    tiltDeg: 177.36, roughness: 0.72, metalness: 0.02, bumpScale: 0.0005,
+    atmoColor: '#f6c978', atmoIntensity: 0.85, atmoPower: 2.8, atmoScale: 1.045,
+  },
+  Earth: { tiltDeg: 23.44, roughness: 0.75, metalness: 0.05, bumpScale: 0 },
+  Mars: {
+    tiltDeg: 25.19, roughness: 0.9, metalness: 0.04, bumpScale: 0.0015,
+    atmoColor: '#e57a4c', atmoIntensity: 0.58, atmoPower: 3.4, atmoScale: 1.038,
+  },
+  Jupiter: {
+    tiltDeg: 3.13, roughness: 0.76, metalness: 0.02, bumpScale: 0.0004,
+    atmoColor: '#ebd0a4', atmoIntensity: 0.48, atmoPower: 3.6, atmoScale: 1.03,
+  },
+  Saturn: {
+    tiltDeg: 26.73, roughness: 0.78, metalness: 0.02, bumpScale: 0.0003,
+    atmoColor: '#ead8a8', atmoIntensity: 0.45, atmoPower: 3.6, atmoScale: 1.032,
+    ringStyle: 'saturn',
+  },
+  Uranus: {
+    tiltDeg: 97.77, roughness: 0.64, metalness: 0.03, bumpScale: 0.00015,
+    atmoColor: '#7ee8f2', atmoIntensity: 0.68, atmoPower: 3.0, atmoScale: 1.04,
+    ringStyle: 'uranus',
+  },
+  Neptune: {
+    tiltDeg: 28.32, roughness: 0.62, metalness: 0.04, bumpScale: 0.00025,
+    atmoColor: '#3b82f6', atmoIntensity: 0.76, atmoPower: 2.9, atmoScale: 1.042,
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Custom GLSL Shaders for Sun, Atmospheres, Planetary Rings, and Belts
+// ---------------------------------------------------------------------------
+
+const SUN_VERTEX = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vNormalWorld;
+  varying vec3 vViewDir;
+  void main() {
+    vUv = uv;
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vNormalWorld = normalize(mat3(modelMatrix) * normal);
+    vViewDir = normalize(cameraPosition - wp.xyz);
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const SUN_FRAGMENT = /* glsl */ `
+  uniform sampler2D uMap;
+  uniform float uTime;
+  varying vec2 vUv;
+  varying vec3 vNormalWorld;
+  varying vec3 vViewDir;
+
+  float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  }
+  float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash(i);
+    float b = hash(i + vec2(1.0, 0.0));
+    float c = hash(i + vec2(0.0, 1.0));
+    float d = hash(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  }
+
+  void main() {
+    vec2 drift1 = vec2(uTime * 0.004, sin(uTime * 0.08 + vUv.y * 12.0) * 0.002);
+    vec2 drift2 = vec2(-uTime * 0.0025, uTime * 0.0018);
+    vec3 tex1 = texture2D(uMap, fract(vUv + drift1)).rgb;
+    vec3 tex2 = texture2D(uMap, fract(vUv * 1.02 + drift2)).rgb;
+    vec3 base = mix(tex1, tex2, 0.25);
+
+    float gran = noise(vUv * vec2(48.0, 24.0) + vec2(uTime * 0.14, -uTime * 0.08));
+    float ndv = clamp(dot(normalize(vNormalWorld), normalize(vViewDir)), 0.0, 1.0);
+    float limb = pow(1.0 - ndv, 2.2);
+
+    vec3 hotCore = vec3(1.05, 0.92, 0.62);
+    vec3 limbColor = vec3(1.0, 0.42, 0.06);
+    vec3 col = base * (0.95 + 0.25 * gran) + hotCore * (0.14 * ndv);
+    col = mix(col, limbColor * 1.35, limb * 0.62);
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
+const CORONA_VERTEX = /* glsl */ `
+  varying vec3 vNormalWorld;
+  varying vec3 vViewDir;
+  void main() {
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vNormalWorld = normalize(mat3(modelMatrix) * normal);
+    vViewDir = normalize(cameraPosition - wp.xyz);
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const CORONA_FRAGMENT = /* glsl */ `
+  uniform vec3 uColor;
+  uniform float uPower;
+  uniform float uIntensity;
+  varying vec3 vNormalWorld;
+  varying vec3 vViewDir;
+  void main() {
+    float rim = clamp(1.0 - abs(dot(normalize(vNormalWorld), normalize(vViewDir))), 0.0, 1.0);
+    float glow = pow(rim, uPower) * uIntensity;
+    gl_FragColor = vec4(uColor * glow, glow);
+  }
+`;
+
+const ATMO_VERTEX = /* glsl */ `
+  varying vec3 vNormalWorld;
+  varying vec3 vWorldPos;
+  varying vec3 vViewDir;
+  void main() {
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vNormalWorld = normalize(mat3(modelMatrix) * normal);
+    vViewDir = normalize(cameraPosition - wp.xyz);
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const ATMO_FRAGMENT = /* glsl */ `
+  uniform vec3 uColor;
+  uniform float uIntensity;
+  uniform float uPower;
+  varying vec3 vNormalWorld;
+  varying vec3 vWorldPos;
+  varying vec3 vViewDir;
+  void main() {
+    vec3 N = normalize(vNormalWorld);
+    vec3 V = normalize(vViewDir);
+    // Sun sits at world origin (0, 0, 0)
+    vec3 L = normalize(-vWorldPos);
+    float fresnel = pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), uPower);
+    float daySide = smoothstep(-0.35, 0.55, dot(N, L));
+    float alpha = fresnel * uIntensity * (0.14 + 0.86 * daySide);
+    gl_FragColor = vec4(uColor * (1.0 + 0.35 * daySide), clamp(alpha, 0.0, 0.92));
+  }
+`;
+
+const RING_VERTEX = /* glsl */ `
+  varying vec3 vLocalPos;
+  varying vec3 vWorldPos;
+  void main() {
+    vLocalPos = position;
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const RING_FRAGMENT = /* glsl */ `
+  uniform float uInnerR;
+  uniform float uOuterR;
+  uniform float uPlanetRadius;
+  uniform vec3 uPlanetPos;
+  uniform int uStyle; // 0 = Saturn, 1 = Uranus
+  varying vec3 vLocalPos;
+  varying vec3 vWorldPos;
+
+  void main() {
+    float r = length(vLocalPos.xy);
+    float t = clamp((r - uInnerR) / max(0.0001, (uOuterR - uInnerR)), 0.0, 1.0);
+
+    vec3 col;
+    float alpha;
+
+    if (uStyle == 0) {
+      // Saturn multi-band C, B, Cassini Division, A, Encke Gap, F rings
+      float fine = 0.82 + 0.18 * sin(t * 210.0) * cos(t * 73.0);
+      float med = 0.88 + 0.12 * sin(t * 48.0 + 1.2);
+
+      // C ring (0.00 - 0.18): faint dusky inner ring
+      float cRing = smoothstep(0.0, 0.04, t) * (1.0 - smoothstep(0.16, 0.20, t)) * 0.24;
+      // B ring (0.19 - 0.57): brightest, densest ochre-cream ring
+      float bRing = smoothstep(0.18, 0.22, t) * (1.0 - smoothstep(0.56, 0.585, t)) * 0.92;
+      // Cassini Division (0.58 - 0.645): iconic dark gap
+      // A ring (0.645 - 0.92): warm pale ring with Encke Gap around 0.845
+      float aRing = smoothstep(0.635, 0.66, t) * (1.0 - smoothstep(0.905, 0.925, t)) * 0.68;
+      float enckeGap = 1.0 - (smoothstep(0.835, 0.842, t) * (1.0 - smoothstep(0.850, 0.857, t)) * 0.85);
+      // F ring (0.96 - 0.985): thin delicate outer shepherd ring
+      float fRing = smoothstep(0.955, 0.968, t) * (1.0 - smoothstep(0.978, 0.99, t)) * 0.34;
+
+      alpha = clamp((cRing + bRing + aRing * enckeGap + fRing) * fine * med, 0.0, 0.95);
+      if (alpha < 0.015) discard;
+
+      vec3 cCol = vec3(0.55, 0.49, 0.44);
+      vec3 bCol = vec3(0.91, 0.82, 0.65);
+      vec3 aCol = vec3(0.78, 0.72, 0.62);
+      col = mix(cCol, bCol, smoothstep(0.15, 0.26, t));
+      col = mix(col, aCol, smoothstep(0.58, 0.68, t));
+      col *= (0.86 + 0.14 * sin(t * 140.0));
+    } else {
+      // Uranus delicate icy-cyan narrow rings
+      float band1 = exp(-pow((t - 0.18) / 0.035, 2.0)) * 0.28;
+      float band2 = exp(-pow((t - 0.44) / 0.04, 2.0)) * 0.34;
+      float band3 = exp(-pow((t - 0.72) / 0.03, 2.0)) * 0.42;
+      float band4 = exp(-pow((t - 0.90) / 0.02, 2.0)) * 0.50;
+      alpha = clamp(band1 + band2 + band3 + band4, 0.0, 0.55);
+      if (alpha < 0.015) discard;
+      col = vec3(0.68, 0.89, 0.96);
+    }
+
+    // Analytical planet shadow on rings (Sun at world origin)
+    vec3 sunDir = normalize(-uPlanetPos); // direction from planet toward Sun
+    vec3 rel = vWorldPos - uPlanetPos;
+    float alongShadow = dot(rel, -sunDir); // positive behind planet away from Sun
+    float shadowFactor = 1.0;
+    if (alongShadow > 0.0) {
+      vec3 perp = rel - (-sunDir * alongShadow);
+      float distFromAxis = length(perp);
+      shadowFactor = smoothstep(uPlanetRadius * 0.94, uPlanetRadius * 1.06, distFromAxis);
+      shadowFactor = mix(0.12, 1.0, shadowFactor);
+    }
+
+    gl_FragColor = vec4(col * shadowFactor, alpha);
+  }
+`;
+
 function HoverLabel({ text, color, y }: { text: string; color: string; y: number }) {
   return (
     <Html center position={[0, y, 0]} style={{ pointerEvents: 'none' }} zIndexRange={[10, 0]}>
       <span
         className="scene-label text-[10px] font-mono px-1.5 py-0.5 rounded whitespace-nowrap select-none animate-fade-in"
-        style={{ color, backgroundColor: 'rgba(0,0,0,0.6)' }}
+        style={{ color, backgroundColor: 'rgba(0,0,0,0.65)', border: '1px solid rgba(255,255,255,0.12)' }}
       >
         {text}
       </span>
@@ -69,15 +308,7 @@ function DotTooltip({ name, color, position }: { name: string; color: string; po
 }
 
 /** Raycast for a generous invisible hit sphere that reports its hit at the
- *  distance of the BODY CENTER rather than the sphere's near surface.
- *
- *  Satellite dots and orbiting probes sit INSIDE these inflated spheres
- *  (Earth's LEO swarm rides at ~1.02× the planet radius, Mars orbiters at
- *  ~1.25×, lunar orbiters at ~1.6× the Moon), so with the default raycast
- *  the sphere's near surface was always the closest hit and the body
- *  swallowed every click on them — their detail cards never appeared.
- *  Ordered by center distance instead, anything in front of the body wins
- *  the click, while clicks on the empty disc still select the body. */
+ *  distance of the BODY CENTER rather than the sphere's near surface. */
 function useCenterDistanceRaycast(radius: number) {
   return useMemo(() => {
     const center = new THREE.Vector3();
@@ -99,6 +330,10 @@ function useCenterDistanceRaycast(radius: number) {
     };
   }, [radius]);
 }
+
+// ---------------------------------------------------------------------------
+// Main SolarSystemView
+// ---------------------------------------------------------------------------
 
 interface SolarSystemViewProps {
   satellites: SatData[];
@@ -127,25 +362,91 @@ export function SolarSystemView({
     THREE.TextureLoader,
     [...PLANETS.map((p) => p.textureUrl), SUN_TEXTURE_URL, '/textures/planets/moon.png']
   );
+
+  // Upgrade every planetary texture to crisp 16x anisotropic sRGB filtering
+  useEffect(() => {
+    textures.forEach((tex) => {
+      tex.anisotropy = 16;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.needsUpdate = true;
+    });
+  }, [textures]);
+
   const sunMap = textures[PLANETS.length];
   const moonMap = textures[PLANETS.length + 1];
   const sunRef = useRef<THREE.Mesh>(null);
   const [sunHovered, setSunHovered] = useState(false);
 
-  // Keep the tap/drag arbiter alive for every body in this scene. The solar view
-  // had exactly the Earth view's disease and worse: a planet's hit sphere is 1.5×
-  // the planet and a moon's is 2×, so any attempt to swing the camera around
-  // pressed something, and every swing re-aimed the camera at whatever it pressed.
+  // Animated Solar Photosphere & Dual Volumetric Corona Shaders
+  const sunMaterial = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uMap: { value: sunMap },
+          uTime: { value: 0 },
+        },
+        vertexShader: SUN_VERTEX,
+        fragmentShader: SUN_FRAGMENT,
+        side: THREE.DoubleSide,
+        toneMapped: false,
+      }),
+    [sunMap]
+  );
+
+  const innerCoronaMat = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: new THREE.Color('#ff8c1a') },
+          uPower: { value: 2.2 },
+          uIntensity: { value: 0.95 },
+        },
+        vertexShader: CORONA_VERTEX,
+        fragmentShader: CORONA_FRAGMENT,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        side: THREE.BackSide,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    []
+  );
+
+  const outerCoronaMat = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: new THREE.Color('#ff5500') },
+          uPower: { value: 3.4 },
+          uIntensity: { value: 0.55 },
+        },
+        vertexShader: CORONA_VERTEX,
+        fragmentShader: CORONA_FRAGMENT,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        side: THREE.BackSide,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    []
+  );
+
+  useEffect(() => () => {
+    sunMaterial.dispose();
+    innerCoronaMat.dispose();
+    outerCoronaMat.dispose();
+  }, [sunMaterial, innerCoronaMat, outerCoronaMat]);
+
   useTapTracking();
 
-  // Probes present at the simulated date (time travel hides future launches).
-  // Re-evaluated at most twice per second.
   const [visibleProbes, setVisibleProbes] = useState<SolarSat[]>(SOLAR_SATELLITES);
   const lastVisCheckRef = useRef(0);
 
-  useFrame(() => {
+  useFrame((_, delta) => {
+    sunMaterial.uniforms.uTime.value += delta;
     if (sunRef.current) {
-      // Sun rotates once every ~25 days
       const days = simulatedTimeRef.current.getTime() / 86400000;
       sunRef.current.rotation.y = (2 * Math.PI * days) / 25.4;
     }
@@ -160,22 +461,26 @@ export function SolarSystemView({
 
   return (
     <group>
-      {/* Sun */}
+      {/* Volumetric Animated Sun */}
       <mesh
         ref={sunRef}
+        material={sunMaterial}
         onPointerOver={(e) => { e.stopPropagation(); setSunHovered(true); }}
         onPointerOut={() => setSunHovered(false)}
       >
-        <sphereGeometry args={[SUN_SCENE_RADIUS, 32, 32]} />
-        {/* DoubleSide: the Sun must never read hollow either. */}
-        <meshBasicMaterial map={sunMap} toneMapped={false} side={THREE.DoubleSide} />
+        <sphereGeometry args={[SUN_SCENE_RADIUS, 96, 64]} />
       </mesh>
-      <mesh>
-        <sphereGeometry args={[SUN_SCENE_RADIUS * 1.18, 32, 32]} />
-        <meshBasicMaterial color="#ff7700" transparent opacity={0.35} blending={THREE.AdditiveBlending} side={THREE.BackSide} />
+      <mesh material={innerCoronaMat} raycast={() => {}}>
+        <sphereGeometry args={[SUN_SCENE_RADIUS * 1.16, 48, 32]} />
       </mesh>
-      {sunHovered && <HoverLabel text="Sun" color="#ffcc66" y={SUN_SCENE_RADIUS * 1.6} />}
-      <pointLight position={[0, 0, 0]} intensity={3} distance={0} decay={0} color="#fff4e0" />
+      <mesh material={outerCoronaMat} raycast={() => {}}>
+        <sphereGeometry args={[SUN_SCENE_RADIUS * 1.48, 48, 32]} />
+      </mesh>
+      {sunHovered && <HoverLabel text="Sun · G2V Star" color="#ffcc66" y={SUN_SCENE_RADIUS * 1.6} />}
+
+      {/* Primary solar light + subtle deep-space fill so night hemispheres retain crisp silhouettes */}
+      <pointLight position={[0, 0, 0]} intensity={3.8} distance={0} decay={0} color="#fff5e4" />
+      <hemisphereLight args={['#a5c8ff', '#101528', 0.24]} />
 
       {PLANETS.map((planet, idx) => (
         <PlanetNode
@@ -208,7 +513,7 @@ export function SolarSystemView({
 }
 
 // ---------------------------------------------------------------------------
-// Planets
+// Planets (Ultra-HD Spheres, Atmospheres, Procedural Rings with Shadows)
 // ---------------------------------------------------------------------------
 
 function PlanetNode({
@@ -229,16 +534,62 @@ function PlanetNode({
 }) {
   const groupRef = useRef<THREE.Group>(null);
   const sphereRef = useRef<THREE.Mesh>(null);
+  const venusCloudRef = useRef<THREE.Mesh>(null);
   const [hovered, setHovered] = useState(false);
   const isSelected = selectedBody?.kind === 'planet' && selectedBody.planet.name === planet.name;
-  // Generous hit area — at true relative scale the rocky planets are tiny.
-  // Center-distance ordering keeps satellites/probes above the surface
-  // clickable even though they sit inside this inflated sphere.
+
+  const visual = PLANET_VISUALS[planet.name] ?? { tiltDeg: 0, roughness: 0.85, metalness: 0.04, bumpScale: 0 };
+  const tiltRad = (visual.tiltDeg * Math.PI) / 180;
+
   const hitRadius = Math.max(planet.sceneRadius * 1.5, 0.02);
   const hitRaycast = useCenterDistanceRaycast(hitRadius);
 
-  // Perfect concentric circle at the planet's mean distance — exactly the
-  // curve getPlanetScenePosition() moves along.
+  // Sun-aware Fresnel atmospheric limb-scattering shader
+  const atmoMaterial = useMemo(() => {
+    if (!visual.atmoColor || planet.name === 'Earth') return null;
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: new THREE.Color(visual.atmoColor) },
+        uIntensity: { value: visual.atmoIntensity ?? 0.6 },
+        uPower: { value: visual.atmoPower ?? 3.2 },
+      },
+      vertexShader: ATMO_VERTEX,
+      fragmentShader: ATMO_FRAGMENT,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      side: THREE.FrontSide,
+      depthWrite: false,
+    });
+  }, [visual.atmoColor, visual.atmoIntensity, visual.atmoPower, planet.name]);
+
+  // Procedural multi-band ring shader with real-time planet shadow casting
+  const ringInner = visual.ringStyle === 'uranus' ? planet.sceneRadius * 1.52 : planet.sceneRadius * 1.24;
+  const ringOuter = visual.ringStyle === 'uranus' ? planet.sceneRadius * 2.04 : planet.sceneRadius * 2.32;
+
+  const ringMaterial = useMemo(() => {
+    if (!visual.ringStyle) return null;
+    return new THREE.ShaderMaterial({
+      uniforms: {
+        uInnerR: { value: ringInner },
+        uOuterR: { value: ringOuter },
+        uPlanetRadius: { value: planet.sceneRadius },
+        uPlanetPos: { value: new THREE.Vector3(1, 0, 0) },
+        uStyle: { value: visual.ringStyle === 'uranus' ? 1 : 0 },
+      },
+      vertexShader: RING_VERTEX,
+      fragmentShader: RING_FRAGMENT,
+      transparent: true,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+  }, [visual.ringStyle, ringInner, ringOuter, planet.sceneRadius]);
+
+  useEffect(() => () => {
+    atmoMaterial?.dispose();
+    ringMaterial?.dispose();
+  }, [atmoMaterial, ringMaterial]);
+
+  // Concentric orbit ring
   const orbitPoints = useMemo(() => {
     const R = auToSceneRadius(planet.orbitAu);
     const pts: THREE.Vector3[] = [];
@@ -249,20 +600,24 @@ function PlanetNode({
     return pts;
   }, [planet.orbitAu]);
 
-  useFrame(() => {
+  useFrame((_, delta) => {
     const time = simulatedTimeRef.current;
     if (groupRef.current) {
       getPlanetScenePosition(planet.name, time, groupRef.current.position);
+      if (ringMaterial) {
+        ringMaterial.uniforms.uPlanetPos.value.copy(groupRef.current.position);
+      }
     }
     if (sphereRef.current) {
       const hours = time.getTime() / 3600000;
       sphereRef.current.rotation.y = (2 * Math.PI * hours) / DAY_HOURS[planet.name];
     }
+    if (venusCloudRef.current) {
+      venusCloudRef.current.rotation.y -= delta * 0.08;
+    }
   });
 
   const handleClick = (e: ThreeEvent<MouseEvent>) => {
-    // stopPropagation stays outside the tap test: a camera drag across this
-    // planet must not fall through to anything behind it either.
     e.stopPropagation();
     if (!wasTap()) return;
     onSelectSat(null);
@@ -273,12 +628,17 @@ function PlanetNode({
   return (
     <group>
       {settings.showOrbits && orbitPoints.length > 0 && (
-        <Line points={orbitPoints} color="#ffffff" lineWidth={1} transparent opacity={0.35} />
+        <Line
+          points={orbitPoints}
+          color={isSelected ? planet.color : '#ffffff'}
+          lineWidth={isSelected ? 1.5 : 1}
+          transparent
+          opacity={isSelected ? 0.65 : 0.28}
+        />
       )}
 
       <group ref={groupRef}>
-        {/* Generous invisible hit area — at true relative scale the rocky
-            planets are tiny, so the sphere itself is too small to click */}
+        {/* Generous invisible hit area */}
         <mesh
           raycast={hitRaycast}
           onClick={handleClick}
@@ -288,36 +648,80 @@ function PlanetNode({
           <sphereGeometry args={[hitRadius, 12, 12]} />
           <meshBasicMaterial visible={false} />
         </mesh>
+
         {planet.name === 'Earth' ? (
-          // The REAL Earth — the same component the Earth view renders
-          // (day/night shader, clouds, atmosphere, GMST rotation), scaled to
-          // the planet's scene radius. Zooming onto Earth in the solar view
-          // shows exactly what the dedicated Earth section shows.
+          // The REAL Earth — day/night shader, clouds, atmosphere, GMST rotation
           <group scale={[planet.sceneRadius, planet.sceneRadius, planet.sceneRadius]}>
             <Earth simulatedTimeRef={simulatedTimeRef} />
+            {/* Solid pointer occluder so satellites behind Earth cannot be hovered or clicked through the globe */}
+            <mesh
+              onClick={handleClick}
+              onPointerDown={(e) => e.stopPropagation()}
+              onPointerMove={(e) => e.stopPropagation()}
+              onPointerOver={(e) => { e.stopPropagation(); setHovered(true); }}
+              onPointerOut={() => setHovered(false)}
+            >
+              <sphereGeometry args={[1.002, 32, 24]} />
+              <meshBasicMaterial colorWrite={false} depthWrite={false} />
+            </mesh>
           </group>
         ) : (
-          <mesh ref={sphereRef} onClick={handleClick}>
-            <sphereGeometry args={[planet.sceneRadius, 32, 32]} />
-            {/* DoubleSide so the planet reads as SOLID: from any angle the
-                surface is drawn — including from inside, where the camera is
-                never supposed to get but a zoom-into-the-planet can briefly
-                pass through before the collision guard pushes it back out. */}
-            <meshStandardMaterial map={texture} roughness={0.85} metalness={0.05} side={THREE.DoubleSide} />
-          </mesh>
-        )}
+          <group rotation={[0, 0, tiltRad]}>
+            {/* Ultra-HD Solid Planet Surface — blocks pointer events so nothing behind the planet can be clicked */}
+            <mesh
+              ref={sphereRef}
+              onClick={handleClick}
+              onPointerDown={(e) => e.stopPropagation()}
+              onPointerMove={(e) => e.stopPropagation()}
+              onPointerOver={(e) => { e.stopPropagation(); setHovered(true); }}
+              onPointerOut={() => setHovered(false)}
+            >
+              <sphereGeometry args={[planet.sceneRadius, 96, 64]} />
+              <meshStandardMaterial
+                map={texture}
+                bumpMap={visual.bumpScale > 0 ? texture : undefined}
+                bumpScale={visual.bumpScale}
+                roughness={visual.roughness}
+                metalness={visual.metalness}
+                side={THREE.FrontSide}
+              />
+            </mesh>
 
-        {planet.hasRings && (
-          <mesh rotation={[Math.PI / 2.35, 0, 0]}>
-            <ringGeometry args={[planet.sceneRadius * 1.35, planet.sceneRadius * 2.1, 64]} />
-            <meshStandardMaterial color="#d9c090" transparent opacity={0.75} side={THREE.DoubleSide} roughness={0.9} />
-          </mesh>
+            {/* Venus super-rotating sulfurous upper cloud deck */}
+            {planet.name === 'Venus' && (
+              <mesh ref={venusCloudRef} raycast={() => {}}>
+                <sphereGeometry args={[planet.sceneRadius * 1.012, 64, 48]} />
+                <meshStandardMaterial
+                  map={texture}
+                  color="#ffe4a8"
+                  transparent
+                  opacity={0.28}
+                  roughness={0.65}
+                  depthWrite={false}
+                />
+              </mesh>
+            )}
+
+            {/* Volumetric Sun-Aware Atmospheric Rim-Glow */}
+            {atmoMaterial && (
+              <mesh material={atmoMaterial} raycast={() => {}}>
+                <sphereGeometry args={[planet.sceneRadius * (visual.atmoScale ?? 1.038), 64, 48]} />
+              </mesh>
+            )}
+
+            {/* Procedural Multi-Band Ring System with Planet Shadow (Saturn & Uranus) */}
+            {ringMaterial && (
+              <mesh rotation={[Math.PI / 2, 0, 0]} material={ringMaterial} raycast={() => {}}>
+                <ringGeometry args={[ringInner, ringOuter, 160, 1]} />
+              </mesh>
+            )}
+          </group>
         )}
 
         {isSelected && (
-          <mesh>
-            <sphereGeometry args={[Math.max(planet.sceneRadius * 1.3, 0.012), 24, 24]} />
-            <meshBasicMaterial color={planet.color} transparent opacity={0.18} blending={THREE.AdditiveBlending} side={THREE.BackSide} />
+          <mesh raycast={() => {}}>
+            <sphereGeometry args={[Math.max(planet.sceneRadius * 1.32, 0.012), 32, 24]} />
+            <meshBasicMaterial color={planet.color} transparent opacity={0.18} blending={THREE.AdditiveBlending} side={THREE.BackSide} depthWrite={false} />
           </mesh>
         )}
 
@@ -353,10 +757,6 @@ function PlanetNode({
           />
         )}
 
-        {/* The picked satellite gets its actual 3D model, flown at its real
-            orbital position around Earth — the solar-view answer to "what does
-            this thing look like", using the same procedural models as the
-            Earth view. Only ever one at a time, so its cost is trivial. */}
         {planet.name === 'Earth' && selectedSat && (
           <SelectedSwarmSat
             planet={planet}
@@ -384,15 +784,9 @@ function MoonNode({
   const [hovered, setHovered] = useState(false);
   const orbitR = moonOrbitSceneRadius(planet, moon);
   const radius = moonSceneRadius(planet, moon);
-  // Center-distance ordering so lunar orbiters (which ride inside this
-  // inflated hit sphere) stay clickable — see useCenterDistanceRaycast.
   const hitRadius = Math.max(radius * 2, 0.006);
   const hitRaycast = useCenterDistanceRaycast(hitRadius);
 
-  // Trace the actual path the position function follows over one period, so
-  // the drawn orbit always matches where the moon really moves (for Earth's
-  // Moon this includes the ephemeris inclination). The trace start date is a
-  // fixed epoch: over a single period the path shape is the same closed curve.
   const orbitLinePoints = useMemo(() => {
     const pts: THREE.Vector3[] = [];
     const periodMs = Math.abs(moon.periodDays) * 86400000;
@@ -421,10 +815,9 @@ function MoonNode({
   return (
     <group>
       {settings.showMoonOrbits && (
-        <Line points={orbitLinePoints} color="#ffffff" lineWidth={0.5} transparent opacity={0.1} />
+        <Line points={orbitLinePoints} color="#ffffff" lineWidth={0.5} transparent opacity={0.12} />
       )}
       <group ref={moonRef}>
-        {/* invisible hit area — true-scale moons are far too small to click */}
         <mesh
           raycast={hitRaycast}
           onClick={handleClick}
@@ -434,15 +827,28 @@ function MoonNode({
           <sphereGeometry args={[hitRadius, 8, 8]} />
           <meshBasicMaterial visible={false} />
         </mesh>
-        <mesh onClick={handleClick}>
-          <sphereGeometry args={[radius, 32, 32]} />
-          {/* DoubleSide: see the planet/moon note — the body must read solid. */}
-          <meshStandardMaterial map={moonMap} color={moon.name === 'Moon' ? '#ffffff' : moon.color} roughness={0.8} metalness={0.1} side={THREE.DoubleSide} />
+        <mesh
+          onClick={handleClick}
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerMove={(e) => e.stopPropagation()}
+          onPointerOver={(e) => { e.stopPropagation(); setHovered(true); }}
+          onPointerOut={() => setHovered(false)}
+        >
+          <sphereGeometry args={[radius, 48, 32]} />
+          <meshStandardMaterial
+            map={moonMap}
+            bumpMap={moonMap}
+            bumpScale={0.0008}
+            color={moon.name === 'Moon' ? '#ffffff' : moon.color}
+            roughness={0.88}
+            metalness={0.06}
+            side={THREE.FrontSide}
+          />
         </mesh>
         {isSelected && (
-          <mesh>
-            <sphereGeometry args={[Math.max(radius * 1.6, 0.005), 12, 12]} />
-            <meshBasicMaterial color={moon.color} transparent opacity={0.25} blending={THREE.AdditiveBlending} side={THREE.BackSide} />
+          <mesh raycast={() => {}}>
+            <sphereGeometry args={[Math.max(radius * 1.6, 0.005), 16, 16]} />
+            <meshBasicMaterial color={moon.color} transparent opacity={0.25} blending={THREE.AdditiveBlending} side={THREE.BackSide} depthWrite={false} />
           </mesh>
         )}
         {(hovered || isSelected) && (
@@ -458,16 +864,10 @@ function MoonNode({
 // ---------------------------------------------------------------------------
 
 const SWARM_BUDGET_MS = 2.0;
-// Angular pick radius (radians) — a few pixels at a typical FOV, so the tiny
-// proportional dots stay clickable. Coarse (touch) pointers get a much wider
-// target, matching Satellites.tsx — fingertip taps never landed otherwise.
 const SWARM_PICK_ANGULAR = 0.004;
 const SWARM_PICK_ANGULAR_COARSE = 0.014;
 const isCoarsePointer = () =>
   typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
-// Same dot-to-planet proportion as the dedicated Earth view (SAT_SIZE 0.0016
-// against Earth radius 1), so satellites look exactly as big relative to
-// Earth here as they do there.
 const SWARM_DOT_FRACTION = 0.0016;
 const swarmColor = new THREE.Color();
 const swarmScratch: ScenePos = { x: 0, y: 0, z: 0 };
@@ -497,22 +897,36 @@ function EarthSwarm({
   const dotMaterial = useMemo(() => createCircleSpriteMaterial({ opacity: 0.9 }), []);
   useEffect(() => () => { dotGeometry.dispose(); dotMaterial.dispose(); }, [dotGeometry, dotMaterial]);
 
-  // Analytic picking against the cached instance matrices — billboard quads
-  // are too small for triangle raycasts, and this is far cheaper anyway.
   const customRaycast = useMemo(() => {
     const worldPos = new THREE.Vector3();
     const hitPoint = new THREE.Vector3();
+    const earthCenter = new THREE.Vector3();
     const pickAngular = isCoarsePointer() ? SWARM_PICK_ANGULAR_COARSE : SWARM_PICK_ANGULAR;
+    const occR = planet.sceneRadius * 1.005;
     return function (this: THREE.InstancedMesh, raycaster: THREE.Raycaster, intersects: THREE.Intersection[]) {
       const o = raycaster.ray.origin;
       const dir = raycaster.ray.direction;
+      // Compute near intersection with solid Earth sphere so satellites behind Earth are never picked
+      earthCenter.set(0, 0, 0).applyMatrix4(this.matrixWorld);
+      const ex = earthCenter.x - o.x;
+      const ey = earthCenter.y - o.y;
+      const ez = earthCenter.z - o.z;
+      const et = ex * dir.x + ey * dir.y + ez * dir.z;
+      let maxAllowedT = Infinity;
+      if (et > 0) {
+        const d2 = (ex * ex + ey * ey + ez * ez) - et * et;
+        if (d2 < occR * occR) {
+          const hitNear = et - Math.sqrt(occR * occR - d2);
+          if (hitNear > 0) maxAllowedT = hitNear;
+        }
+      }
       const arr = this.instanceMatrix.array as Float32Array;
       const n = this.count;
       let bestI = -1;
-      let bestT = Infinity;
+      let bestT = maxAllowedT;
       for (let i = 0; i < n; i++) {
         const base = i * 16;
-        if (arr[base] === 0) continue; // hidden (scale 0)
+        if (arr[base] === 0) continue;
         worldPos.set(arr[base + 12], arr[base + 13], arr[base + 14]).applyMatrix4(this.matrixWorld);
         const vx = worldPos.x - o.x;
         const vy = worldPos.y - o.y;
@@ -558,10 +972,6 @@ function EarthSwarm({
     const total = satellites.length;
     const matrices = mesh.instanceMatrix.array as Float32Array;
 
-    // Time-budgeted round-robin (see Satellites.tsx) — stable frame rate
-    // regardless of fleet size or time jumps. Most iterations are cache
-    // hits (extrapolation); full SGP4 runs are the expensive path and get
-    // an immediate deadline re-check each.
     let wallNow = performance.now();
     const deadline = wallNow + SWARM_BUDGET_MS;
     let processed = 0;
@@ -569,7 +979,6 @@ function EarthSwarm({
 
     while (processed < total) {
       const sat = satellites[i];
-      // Time travel: hide satellites that had not been launched yet.
       let res: PropResult = PROP_FAILED;
       if (nowMs >= sat.launchMs) {
         res = getScenePositionCached(sat.satrec, nowMs, swarmScratch, Infinity, wallNow);
@@ -582,9 +991,6 @@ function EarthSwarm({
         ) || 1;
         const rKm = len * 6371;
         const dist = planet.sceneRadius * earthSatSceneFactor(rKm);
-        // The selected satellite is drawn as its real 3D model by
-        // SelectedSwarmSat, so its dot is hidden (scale 0) rather than merely
-        // enlarged — otherwise a bright speck sits inside the model's body.
         const s = sat === selectedSat ? 0 : 1;
         matrices[base] = s;
         matrices[base + 5] = s;
@@ -622,12 +1028,8 @@ function EarthSwarm({
         onPointerDown={(e) => {
           e.stopPropagation();
           setHovered(null);
-          // Same rule as the Earth view's dots: capture WHICH dot was pressed
-          // now (they move), select only if the press ends as a tap.
           if (e.instanceId !== undefined) armTap(e, e.instanceId);
         }}
-        // Swallow the click so it can't fall through to the planet's hit
-        // sphere behind the dot and replace the satellite selection.
         onClick={(e) => e.stopPropagation()}
         onPointerMove={(e) => {
           e.stopPropagation();
@@ -640,7 +1042,7 @@ function EarthSwarm({
           if (hovered?.sat === sat) return;
           const arr = mesh.instanceMatrix.array as Float32Array;
           const base = e.instanceId * 16;
-          if (arr[base] === 0) return; // hidden
+          if (arr[base] === 0) return;
           setHovered({ sat, position: new THREE.Vector3(arr[base + 12], arr[base + 13], arr[base + 14]) });
         }}
         onPointerOut={() => setHovered(null)}
@@ -654,16 +1056,7 @@ function EarthSwarm({
 // The selected Earth satellite, shown as its real 3D model in the solar view.
 // ---------------------------------------------------------------------------
 
-// Solar-view Earth is drawn at planet.sceneRadius (~0.0275 scene units), but the
-// procedural SatelliteModel is authored around Earth-view scale where the globe
-// has radius 1. Rendered raw it would be dozens of times too big, so it is
-// scaled down by the same planet-radius ratio and then nudged up a little so it
-// stays legible against the tiny globe without dwarfing it. Empirically this
-// reads as a real spacecraft parked in orbit rather than a speck or a moon.
 const SWARM_MODEL_SCALE = 0.9;
-// Re-anchor the selected model's propagation cache on the same 5 s cadence the
-// Earth view's tracked satellite uses — short enough that the model never lags
-// its dot, long enough that the correction is sub-metre and invisible.
 const SWARM_MODEL_MAX_AGE_MS = 5000;
 
 function SelectedSwarmSat({
@@ -675,9 +1068,6 @@ function SelectedSwarmSat({
 }) {
   const groupRef = useRef<THREE.Group>(null);
   const scratch = useMemo<ScenePos>(() => ({ x: 0, y: 0, z: 0 }), []);
-
-  // The model is authored at Earth-view scale (globe radius = 1); bring it down
-  // to the solar-view globe and hold it steady across zooms.
   const modelScale = planet.sceneRadius * SWARM_MODEL_SCALE;
 
   useFrame(() => {
@@ -688,8 +1078,6 @@ function SelectedSwarmSat({
     const res = getScenePositionCached(sat.satrec, nowMs, scratch, SWARM_MODEL_MAX_AGE_MS, performance.now());
     if (res === PROP_FAILED) { g.visible = false; return; }
     g.visible = true;
-    // Same radial placement the swarm dot uses, so the model sits exactly where
-    // its dot was — see EarthSwarm's per-instance transform.
     const len = Math.sqrt(scratch.x * scratch.x + scratch.y * scratch.y + scratch.z * scratch.z) || 1;
     const rKm = len * 6371;
     const dist = planet.sceneRadius * earthSatSceneFactor(rKm);
@@ -704,8 +1092,6 @@ function SelectedSwarmSat({
     <group
       ref={groupRef}
       scale={modelScale}
-      // Swallow pointer events so clicking the model can't fall through to
-      // Earth's inflated hit sphere and swap the selection to the planet.
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >
@@ -735,13 +1121,11 @@ function ProbeNode({
     }
   });
 
-  // Dot size by regime: deep-space craft get visible dots, but craft hugging
-  // a true-scale (tiny) planet or moon must not dwarf their host.
   const dotSize =
     probe.kind === 'escape' ? 0.012
     : probe.kind === 'heliocentric' || probe.kind === 'cruise' ? 0.006
     : probe.kind === 'l1' || probe.kind === 'l2' ? 0.0025
-    : 0.0008; // orbiter / moon-orbiter
+    : 0.0008;
 
   return (
     <group ref={groupRef}>
@@ -750,7 +1134,6 @@ function ProbeNode({
         onPointerOver={(e) => { e.stopPropagation(); setHovered(true); }}
         onPointerOut={() => setHovered(false)}
       >
-        {/* generous invisible hit area */}
         <sphereGeometry args={[Math.max(dotSize * 3, 0.004), 8, 8]} />
         <meshBasicMaterial visible={false} />
       </mesh>
@@ -760,9 +1143,9 @@ function ProbeNode({
       </mesh>
       {(isSelected || hovered) && (
         <>
-          <mesh>
+          <mesh raycast={() => {}}>
             <sphereGeometry args={[dotSize * 2.2, 24, 16]} />
-            <meshBasicMaterial color={probe.color} transparent opacity={0.35} blending={THREE.AdditiveBlending} />
+            <meshBasicMaterial color={probe.color} transparent opacity={0.35} blending={THREE.AdditiveBlending} depthWrite={false} />
           </mesh>
           <HoverLabel text={probe.name} color={probe.color} y={dotSize * 4 + 0.02} />
         </>

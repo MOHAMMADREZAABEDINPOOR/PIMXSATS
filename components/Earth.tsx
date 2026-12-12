@@ -68,6 +68,7 @@ interface EarthProps {
   simulatedTimeRef?: React.MutableRefObject<Date>;
   showClouds?: boolean;
   showAtmosphere?: boolean;
+  showAuroras?: boolean;
   showNightLights?: boolean;
   enableMovement?: boolean;
 }
@@ -136,6 +137,7 @@ export function Earth({
   simulatedTimeRef,
   showClouds = true,
   showAtmosphere = true,
+  showAuroras = true,
   showNightLights = true,
   enableMovement = true,
 }: EarthProps) {
@@ -242,12 +244,14 @@ export function Earth({
     uCloudTexture: { value: null as THREE.Texture | null },
     uSunDirection: { value: new THREE.Vector3(1, 0, 0) },
     uShowAtmosphere: { value: 1.0 },
+    uShowAuroras: { value: 1.0 },
     uShowNightLights: { value: 1.0 },
     // Cloud shadows cast onto the surface. Zero when the cloud layer is hidden,
     // so the two toggles never disagree about whether there are clouds.
     uCloudShadow: { value: 1.0 },
     uDriftHours: { value: 0.0 },
     uBulkDeg: { value: 0.0 },
+    uTime: { value: 0.0 },
   }), [colorMap, lightsMap, specularMap]);
 
   const cloudUniforms = useMemo(() => ({
@@ -267,6 +271,7 @@ export function Earth({
   const outerAtmosphereUniforms = useMemo(() => ({
     uSunDirection: { value: new THREE.Vector3(1, 0, 0) },
     uShowAtmosphere: { value: 1.0 },
+    uTime: { value: 0.0 },
   }), []);
 
   const earthMaterialRef = useRef<THREE.ShaderMaterial>(null);
@@ -332,11 +337,13 @@ export function Earth({
     if (earthMaterialRef.current) {
       const u = earthMaterialRef.current.uniforms;
       u.uShowAtmosphere.value = showAtmosphere ? 1.0 : 0.0;
+      u.uShowAuroras.value = showAuroras ? 1.0 : 0.0;
       u.uShowNightLights.value = showNightLights ? 1.0 : 0.0;
       u.uCloudShadow.value = showClouds ? 1.0 : 0.0;
       u.uDriftHours.value = driftHours;
       u.uBulkDeg.value = bulkDeg;
       u.uSunDirection.value.copy(sunDirScratch);
+      u.uTime.value += delta;
       // Bind the cloud composite through the live material uniform, exactly like
       // every other uniform here. Setting it only on the memoized `uniforms`
       // object (in an effect) silently missed: r3f does not keep
@@ -358,6 +365,7 @@ export function Earth({
       const u = atmosphereMaterialRef.current.uniforms;
       u.uShowAtmosphere.value = showAtmosphere ? 1.0 : 0.0;
       u.uSunDirection.value.copy(sunDirScratch);
+      u.uTime.value += delta;
     }
 
     // Earth rotation from GMST (Greenwich Mean Sidereal Time), computed from
@@ -431,10 +439,12 @@ export function Earth({
             uniform sampler2D uCloudTexture;
             uniform vec3 uSunDirection;
             uniform float uShowAtmosphere;
+            uniform float uShowAuroras;
             uniform float uShowNightLights;
             uniform float uCloudShadow;
             uniform float uDriftHours;
             uniform float uBulkDeg;
+            uniform float uTime;
 
             ${CLOUD_ADVECTION_GLSL}
 
@@ -486,9 +496,25 @@ export function Earth({
               if (uShowAtmosphere > 0.5) {
                 float rim = 1.0 - max(dot(normal, viewDir), 0.0);
                 rim = pow(rim, 3.0);
-                vec3 atmosphereGlow = vec3(0.30, 0.50, 0.90) * rim * 0.25;
+                // Warm golden-orange Rayleigh sunrise/sunset scatter right along the terminator
+                float terminatorBand = exp(-pow(dotSun / 0.14, 2.0));
+                vec3 sunsetGlow = vec3(1.0, 0.44, 0.16) * terminatorBand * (0.14 + rim * 0.42);
+                vec3 atmosphereGlow = vec3(0.28, 0.56, 0.98) * rim * 0.32;
                 float glowMask = smoothstep(-0.2, 0.3, dotSun);
-                finalColor += atmosphereGlow * glowMask;
+                finalColor += atmosphereGlow * glowMask + sunsetGlow;
+
+                // Live Aurora Borealis & Australis ovals on the night side near +-68 deg latitude
+                if (uShowAuroras > 0.5) {
+                float absLat = abs((vUv.y - 0.5) * 180.0);
+                float auroraLat = exp(-pow((absLat - 68.5) / 5.2, 2.0));
+                float nightMask = smoothstep(0.08, -0.18, dotSun);
+                float lonAngle = vUv.x * 6.2831853;
+                float curtain = 0.5 + 0.5 * sin(lonAngle * 9.0 + uTime * 0.55 + sin(lonAngle * 4.0 - uTime * 0.35) * 1.8);
+                float shimmer = 0.55 + 0.45 * sin(lonAngle * 19.0 - uTime * 1.15);
+                float auroraStrength = auroraLat * nightMask * curtain * shimmer * (0.38 + rim * 0.85);
+                vec3 auroraCol = mix(vec3(0.08, 0.95, 0.52), vec3(0.55, 0.25, 0.95), smoothstep(66.0, 74.0, absLat));
+                finalColor += auroraCol * auroraStrength * 0.55;
+                }
               }
 
               gl_FragColor = vec4(finalColor, 1.0);
@@ -612,9 +638,14 @@ export function Earth({
               float rim = 1.0 - max(dot(normal, viewDir), 0.0);
               rim = pow(rim, 3.5);
 
-              float glowMask = smoothstep(-0.4, 0.2, dot(normal, normalize(uSunDirection)));
-              vec3 color = vec3(0.32, 0.55, 0.95) * rim * 1.5 * glowMask;
-              gl_FragColor = vec4(color, rim * 0.4 * glowMask);
+              float dSun = dot(normal, normalize(uSunDirection));
+              float glowMask = smoothstep(-0.4, 0.2, dSun);
+              float sunsetMask = exp(-pow(dSun / 0.22, 2.0));
+              vec3 dayBlue = vec3(0.30, 0.58, 0.98);
+              vec3 sunsetOrange = vec3(1.0, 0.48, 0.18);
+              vec3 tint = mix(dayBlue, sunsetOrange, sunsetMask * 0.45);
+              vec3 color = tint * rim * 1.65 * glowMask;
+              gl_FragColor = vec4(color, rim * 0.44 * glowMask);
             }
           `}
           transparent={true}

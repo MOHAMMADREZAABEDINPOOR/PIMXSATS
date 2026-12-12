@@ -5,6 +5,7 @@
 export interface EarthSettings {
   showClouds: boolean;
   showAtmosphere: boolean;
+  showAuroras: boolean;
   showNightLights: boolean;
   showOrbitPath: boolean;
   showCoverage: boolean;
@@ -30,6 +31,7 @@ export interface SolarSettings {
 export const DEFAULT_EARTH_SETTINGS: EarthSettings = {
   showClouds: true,
   showAtmosphere: true,
+  showAuroras: true,
   showNightLights: true,
   showOrbitPath: true,
   showCoverage: true,

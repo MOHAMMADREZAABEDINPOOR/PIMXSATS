@@ -2,6 +2,8 @@
 
 import { SatData, OrbitBand, getSatelliteRealtimeInfo, SatelliteRealtimeInfo } from '@/lib/satellite';
 import { SOLAR_SATELLITES, SolarSat, SelectedBody, PLANETS } from '@/lib/solar-system';
+import { PLANET_ENVIRONMENTS } from '@/lib/solar-missions';
+import { getPlanetHeliocentric } from '@/lib/astronomy';
 import {
   EarthSettings, SolarSettings,
   EARTH_SPEED_PRESETS, SOLAR_SPEED_PRESETS, formatSpeed,
@@ -18,6 +20,9 @@ import { PLAY_START_YEAR } from '@/lib/history';
 import { useFavorites } from '@/hooks/use-favorites';
 import { useUserLocation } from '@/hooks/use-location';
 import { GroundTrack } from './GroundTrack';
+import { ConjunctionPanel } from './ConjunctionPanel';
+import { describeLocation } from '@/lib/geo-regions';
+import type { PaletteAction } from './CommandPalette';
 import { PassesPanel } from './PassesPanel';
 import { RadioPanel } from './RadioPanel';
 import { FavoritesPanel, FavoriteStar } from './FavoritesPanel';
@@ -32,7 +37,7 @@ import {
   Hand, Camera, Film, Map as MapIcon, Radar, Square, Share2, Link2,
   Volume2, VolumeX, Calendar, RadioTower, Layers,
   Activity, Newspaper, History, Ruler, Telescope, Columns2, Maximize2, Minimize2,
-  Heart,
+  Heart, Flame, Command, Keyboard, ShieldAlert, Signal, Sparkles, Scale, Globe2,
 } from 'lucide-react';
 import { useState, useMemo, useEffect, useRef, memo } from 'react';
 import dynamic from 'next/dynamic';
@@ -71,6 +76,54 @@ const HistoryScrubber = dynamic(
 );
 const ScalePanel = dynamic(
   () => import('./ScalePanel').then((m) => ({ default: m.ScalePanel })),
+  { ssr: false }
+);
+const OrbitalLabPanel = dynamic(
+  () => import('./OrbitalLabPanel').then((m) => ({ default: m.OrbitalLabPanel })),
+  { ssr: false }
+);
+const ConstellationPanel = dynamic(
+  () => import('./ConstellationPanel').then((m) => ({ default: m.ConstellationPanel })),
+  { ssr: false }
+);
+const SpaceOpsPanel = dynamic(
+  () => import('./SpaceOpsPanel').then((m) => ({ default: m.SpaceOpsPanel })),
+  { ssr: false }
+);
+const CommandPalette = dynamic(
+  () => import('./CommandPalette').then((m) => ({ default: m.CommandPalette })),
+  { ssr: false }
+);
+const ShortcutsModal = dynamic(
+  () => import('./CommandPalette').then((m) => ({ default: m.ShortcutsModal })),
+  { ssr: false }
+);
+const GroundStationsPanel = dynamic(
+  () => import('./GroundStationsPanel').then((m) => ({ default: m.GroundStationsPanel })),
+  { ssr: false }
+);
+const SpaceStationsPanel = dynamic(
+  () => import('./SpaceStationsPanel').then((m) => ({ default: m.SpaceStationsPanel })),
+  { ssr: false }
+);
+const PlanetaryEventsPanel = dynamic(
+  () => import('./PlanetaryEventsPanel').then((m) => ({ default: m.PlanetaryEventsPanel })),
+  { ssr: false }
+);
+const SmallBodiesPanel = dynamic(
+  () => import('./SmallBodiesPanel').then((m) => ({ default: m.SmallBodiesPanel })),
+  { ssr: false }
+);
+const SolarMissionPlanner = dynamic(
+  () => import('./SolarMissionPlanner').then((m) => ({ default: m.SolarMissionPlanner })),
+  { ssr: false }
+);
+const PlanetComparePanel = dynamic(
+  () => import('./PlanetComparePanel').then((m) => ({ default: m.PlanetComparePanel })),
+  { ssr: false }
+);
+const SolarAtlasPanel = dynamic(
+  () => import('./SolarAtlasPanel').then((m) => ({ default: m.SolarAtlasPanel })),
   { ssr: false }
 );
 
@@ -427,6 +480,8 @@ function TimeAndScenePanel({
               onChange={(v) => onEarthSettingsChange({ ...earthSettings, showClouds: v })} />
             <ToggleRow label="Atmosphere" checked={earthSettings.showAtmosphere}
               onChange={(v) => onEarthSettingsChange({ ...earthSettings, showAtmosphere: v })} />
+            <ToggleRow label="Auroras" checked={earthSettings.showAuroras ?? true}
+              onChange={(v) => onEarthSettingsChange({ ...earthSettings, showAuroras: v })} />
             <ToggleRow label="Night Lights" checked={earthSettings.showNightLights}
               onChange={(v) => onEarthSettingsChange({ ...earthSettings, showNightLights: v })} />
             <ToggleRow label="Orbit Path" checked={earthSettings.showOrbitPath}
@@ -1029,13 +1084,14 @@ function SignalStrip({ oneWaySeconds }: { oneWaySeconds: number }) {
 // far the heaviest thing the client can be asked to do, and it ran simply because
 // a tab was open. The panel component is still in the tree (components/
 // ConjunctionPanel.tsx) if it is ever wanted behind an explicit action.
-type InfoTab = 'data' | 'track' | 'passes' | 'radio';
+type InfoTab = 'data' | 'track' | 'passes' | 'radio' | 'radar';
 
 const INFO_TABS: { id: InfoTab; label: string; icon: typeof Globe }[] = [
   { id: 'data', label: 'Data', icon: Rocket },
   { id: 'track', label: 'Track', icon: MapIcon },
   { id: 'passes', label: 'Passes', icon: Radar },
   { id: 'radio', label: 'Radio', icon: RadioTower },
+  { id: 'radar', label: 'Radar', icon: ShieldAlert },
 ];
 
 const EARTH_SURFACE_KM2 = 510072000;
@@ -1047,6 +1103,7 @@ function InfoCard({
   planetInterior, onExploreInterior,
   onCompare,
   locationPermission = 'idle', onRequestLocation,
+  catalog = [], onSelectSat, onSelectBody,
   desktopMode = false,
 }: {
   selectedSat: SatData | null;
@@ -1068,6 +1125,9 @@ function InfoCard({
   /** Geolocation grant state + requester, threaded into the Passes tab. */
   locationPermission?: 'idle' | 'pending' | 'granted' | 'denied';
   onRequestLocation?: () => void;
+  catalog?: SatData[];
+  onSelectSat?: (sat: SatData) => void;
+  onSelectBody?: (body: SelectedBody) => void;
   desktopMode?: boolean;
 }) {
   const [tab, setTab] = useState<InfoTab>('data');
@@ -1179,25 +1239,68 @@ function InfoCard({
             const isMoon = selectedBody.kind === 'moon';
             const body = isMoon ? selectedBody.moon! : selectedBody.planet;
             const p = Math.abs(body.periodDays);
-            return [
+            if (isMoon) {
+              return [
+                { label: 'Radius', value: `${body.radiusKm.toLocaleString()} km`,
+                  title: `${(body.radiusKm / 1737).toFixed(2)}× Earth's Moon` },
+                { label: 'From planet', value: formatKm(selectedBody.moon!.orbitKm),
+                  title: `${selectedBody.moon!.orbitKm.toLocaleString()} km orbital radius` },
+                { label: 'Orbital period',
+                  value: p >= 365 ? `${(p / 365.25).toFixed(1)} yr` : `${p.toFixed(2)} d`,
+                  title: `${p.toLocaleString(undefined, { maximumFractionDigits: 2 })} Earth days per orbit` },
+                { label: 'Direction', value: body.periodDays < 0 ? 'RETROGRADE' : 'PROGRADE',
+                  tone: body.periodDays < 0 ? 'text-amber-400' : undefined,
+                  title: body.periodDays < 0
+                    ? 'Orbits against its planet’s rotation — a captured body, most likely'
+                    : 'Orbits the same way its planet turns' },
+              ] as Stat[];
+            }
+            const env = PLANET_ENVIRONMENTS.find((e) => e.name === selectedBody.planet.name);
+            let liveEarthDistAu: number | null = null;
+            if (now && selectedBody.planet.name !== 'Earth') {
+              try {
+                const ep = getPlanetHeliocentric('Earth', now);
+                const pp = getPlanetHeliocentric(selectedBody.planet.name, now);
+                if (ep && pp) {
+                  const d = Math.hypot(pp.x - ep.x, pp.y - ep.y);
+                  if (Number.isFinite(d)) liveEarthDistAu = d;
+                }
+              } catch { /* ignore */ }
+            }
+            const dayAbs = env ? Math.abs(env.dayHours) : 24;
+            const dayStr = env
+              ? `${dayAbs >= 48 ? `${(dayAbs / 24).toFixed(1)} d` : `${dayAbs.toFixed(1)} h`}${env.dayHours < 0 ? ' ↺' : ''}`
+              : '—';
+            const out: Stat[] = [
               { label: 'Radius', value: `${body.radiusKm.toLocaleString()} km`,
                 title: `${(body.radiusKm / 6371).toFixed(2)}× Earth's radius` },
-              { label: isMoon ? 'From planet' : 'From Sun',
-                value: isMoon ? formatKm(selectedBody.moon!.orbitKm) : `${selectedBody.planet.orbitAu} AU`,
-                title: isMoon
-                  ? `${selectedBody.moon!.orbitKm.toLocaleString()} km orbital radius`
-                  : `${selectedBody.planet.orbitAu} astronomical units — ${(selectedBody.planet.orbitAu * 149.6).toFixed(1)} million km` },
+              { label: 'From Sun', value: `${selectedBody.planet.orbitAu} AU`,
+                title: `${(selectedBody.planet.orbitAu * 149.6).toFixed(1)} million km from the Sun` },
               { label: 'Orbital period',
                 value: p >= 365 ? `${(p / 365.25).toFixed(1)} yr` : `${p.toFixed(1)} d`,
                 title: `${p.toLocaleString(undefined, { maximumFractionDigits: 2 })} Earth days per orbit` },
-              isMoon
-                ? { label: 'Direction', value: body.periodDays < 0 ? 'RETROGRADE' : 'PROGRADE',
-                    tone: body.periodDays < 0 ? 'text-amber-400' : undefined,
-                    title: body.periodDays < 0
-                      ? 'Orbits against its planet’s rotation — a captured body, most likely'
-                      : 'Orbits the same way its planet turns' }
-                : { label: 'Moons shown', value: String(selectedBody.planet.moons.length) },
-            ] as Stat[];
+              ...(liveEarthDistAu !== null
+                ? [
+                    { label: 'Live Earth Dist', value: `${liveEarthDistAu.toFixed(2)} AU`, tone: 'text-cyan-300',
+                      title: `${(liveEarthDistAu * 149.6).toFixed(1)} million km right now` },
+                    { label: 'Light Delay', value: `${(liveEarthDistAu * 8.3167).toFixed(1)} min`, tone: 'text-amber-300',
+                      title: 'One-way radio / light travel time from Earth' },
+                  ]
+                : []),
+              ...(env
+                ? [
+                    { label: 'Gravity', value: `${env.gravityMs2} m/s²`,
+                      title: `${(env.gravityMs2 / 9.81).toFixed(2)} g relative to Earth` },
+                    { label: 'Escape Vel', value: `${env.escapeVelKmS} km/s` },
+                    { label: 'Mean Temp', value: `${env.meanTempC > 0 ? '+' : ''}${env.meanTempC}°C`,
+                      tone: env.meanTempC > 100 ? 'text-orange-400' : env.meanTempC < -80 ? 'text-sky-300' : 'text-emerald-300' },
+                    { label: 'Day Length', value: dayStr,
+                      title: env.dayHours < 0 ? 'Retrograde rotation (spins backwards)' : 'Sidereal rotation period' },
+                    { label: 'Known Moons', value: `${env.moonsCount} (${selectedBody.planet.moons.length} 3D)` },
+                  ]
+                : [{ label: 'Moons shown', value: String(selectedBody.planet.moons.length) }]),
+            ];
+            return out;
           })()
         : [];
 
@@ -1337,6 +1440,67 @@ function InfoCard({
             {/* Full text now that the pane scrolls. This used to be clamped to
                 two lines precisely to avoid a scrollbar; with one available,
                 truncating the description buys nothing. */}
+            {selectedBody?.kind === 'planet' && (() => {
+              const env = PLANET_ENVIRONMENTS.find((e) => e.name === selectedBody.planet.name);
+              const moons = selectedBody.planet.moons;
+              return (
+                <>
+                  {env && (
+                    <div className="bg-white/[0.04] border border-white/8 rounded-lg p-2.5 font-mono space-y-1.5">
+                      <div className="flex items-center justify-between text-[9px] uppercase tracking-wider">
+                        <span className="text-gray-400">Atmosphere</span>
+                        <span className="text-cyan-300 truncate max-w-[65%]">{env.atmosphereLabel}</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full overflow-hidden flex bg-black/50">
+                        {env.atmosphere.map((g) => (
+                          <div
+                            key={g.gas}
+                            style={{ width: `${Math.max(4, g.pct)}%`, backgroundColor: g.color }}
+                            title={`${g.gas}: ${g.pct}%`}
+                          />
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {env.atmosphere.map((g) => (
+                          <span
+                            key={g.gas}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/45 border border-white/10 text-[9px] text-gray-200"
+                          >
+                            <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: g.color }} />
+                            {g.gas} {g.pct}%
+                          </span>
+                        ))}
+                      </div>
+                      <p className="text-[10px] text-amber-200/90 leading-snug pt-0.5">
+                        ✦ {env.extremeFact}
+                      </p>
+                    </div>
+                  )}
+
+                  {moons.length > 0 && onSelectBody && (
+                    <div className="bg-white/[0.04] border border-white/8 rounded-lg p-2.5 font-mono space-y-1.5">
+                      <div className="text-[9px] text-gray-400 uppercase tracking-wider">
+                        Major Moons ({moons.length}) — Tap to Fly
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {moons.map((m) => (
+                          <button
+                            key={m.name}
+                            type="button"
+                            onClick={() => onSelectBody({ kind: 'moon', planet: selectedBody.planet, moon: m })}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/5 hover:bg-cyan-500/20 border border-white/10 hover:border-cyan-400/50 text-[9.5px] text-gray-200 hover:text-white transition-colors cursor-pointer"
+                          >
+                            <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: m.color }} />
+                            {m.name}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+
             {headerFact && (
               <p className="text-[11px] text-gray-400 font-mono leading-snug bg-white/5 px-2.5 py-2 rounded-lg border border-white/5">
                 {headerFact}
@@ -1392,6 +1556,20 @@ function InfoCard({
           <div className="min-h-0 flex-1 overflow-y-auto custom-scrollbar pr-0.5">
             {selectedSat && now && (
               <RadioPanel sat={selectedSat} observer={observerCoords} now={now} />
+            )}
+          </div>
+        )}
+
+        {activeTab === 'radar' && (
+          <div className="min-h-0 flex-1 overflow-y-auto custom-scrollbar pr-0.5">
+            {selectedSat && now && onSelectSat && (
+              <ConjunctionPanel
+                sat={selectedSat}
+                catalog={catalog}
+                now={now}
+                timeZone={timeZone}
+                onSelectSat={onSelectSat}
+              />
             )}
           </div>
         )}
@@ -1524,6 +1702,17 @@ export function UIOverlay({
     return satellites.find(s => s.name.toUpperCase().includes('ISS') || s.name.toUpperCase().includes('ZARYA'));
   }, [satellites]);
 
+  const issLiveTicker = useMemo(() => {
+    if (!issSatellite || !now) return null;
+    const info = getSatelliteRealtimeInfo(issSatellite.satrec, now);
+    if (!info) return null;
+    return {
+      region: describeLocation(info.lat, info.lng).name,
+      altKm: info.altitude,
+      speedKmS: info.speed,
+    };
+  }, [issSatellite, now]);
+
   useEffect(() => {
     // The overlay clock ticks locally from the mutable time ref — the 3D
     // scene and app tree are not re-rendered by this.
@@ -1541,14 +1730,45 @@ export function UIOverlay({
       const el = document.activeElement;
       const typing = el instanceof HTMLElement &&
         (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
-      if (e.key === '/' && !typing) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPanel((cur) => (cur === 'palette' ? null : 'palette'));
+        return;
+      }
+      if (typing) return;
+      if (e.key === '/') {
         e.preventDefault();
         searchInputRef.current?.focus();
+      } else if (e.key === '?') {
+        e.preventDefault();
+        setPanel((cur) => (cur === 'shortcuts' ? null : 'shortcuts'));
+      } else if (e.key.toLowerCase() === 's' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setPanel((cur) => (cur === 'stations' ? null : 'stations'));
+      } else if (e.key.toLowerCase() === 'd' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setPanel((cur) => (cur === 'dsn' ? null : 'dsn'));
+      } else if (e.key.toLowerCase() === 'a' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setPanel((cur) => (cur === 'alignments' ? null : 'alignments'));
+      } else if (e.key.toLowerCase() === 'n' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setPanel((cur) => (cur === 'smallbodies' ? null : 'smallbodies'));
+      } else if (e.key.toLowerCase() === 'l' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setPanel((cur) => (cur === 'lab' ? null : 'lab'));
+      } else if (e.key.toLowerCase() === 'f' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setPanel((cur) => (cur === 'fleets' ? null : 'fleets'));
+      } else if (e.key.toLowerCase() === 'o' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setPanel((cur) => (cur === 'ops' ? null : 'ops'));
+      } else if (e.key.toLowerCase() === 'i' && !e.metaKey && !e.ctrlKey && !e.altKey && issSatellite) {
+        onViewModeChange('earth');
+        onSelectSat(issSatellite);
+        onIsFocusedChange(true);
+      } else if (e.key.toLowerCase() === 'r' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        onResetView();
+      } else if (e.key.toLowerCase() === 'k' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setKiosk((v) => !v);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [issSatellite, onViewModeChange, onSelectSat, onIsFocusedChange, onResetView]);
 
   // Closing the card must also end the follow, not just drop the selection.
   // Focus with nothing selected is a dead state: the rig has nothing to track,
@@ -1630,7 +1850,7 @@ export function UIOverlay({
   // HISTORY case showed — actively broken-looking. Opening any of them closes
   // whichever was open. The boolean/setter pairs below keep every call site a
   // one-liner, exactly as when each had its own useState.
-  type PanelId = 'dashboard' | 'briefing' | 'compare' | 'sky' | 'scrubber' | 'scale';
+  type PanelId = 'dashboard' | 'briefing' | 'compare' | 'sky' | 'scrubber' | 'scale' | 'lab' | 'fleets' | 'ops' | 'palette' | 'shortcuts' | 'stations' | 'dsn' | 'alignments' | 'smallbodies' | 'missions' | 'planetlab' | 'atlas';
   const [panel, setPanel] = useState<PanelId | null>(null);
   /** `set(true)` makes `id` the one open panel; `set(false)` closes it, but only
    *  if it is still the open one — so a stale close from an unmounting panel
@@ -1648,6 +1868,50 @@ export function UIOverlay({
   const setBriefingOpen = openPanel('briefing');
   const setCompareOpen = openPanel('compare');
   const setSkyOpen = openPanel('sky');
+  const labOpen = panel === 'lab';
+  const fleetsOpen = panel === 'fleets';
+  const opsOpen = panel === 'ops';
+  const paletteOpen = panel === 'palette';
+  const shortcutsOpen = panel === 'shortcuts';
+  const setLabOpen = openPanel('lab');
+  const setFleetsOpen = openPanel('fleets');
+  const setOpsOpen = openPanel('ops');
+  const setPaletteOpen = openPanel('palette');
+  const setShortcutsOpen = openPanel('shortcuts');
+  const stationsOpen = panel === 'stations';
+  const dsnOpen = panel === 'dsn';
+  const alignmentsOpen = panel === 'alignments';
+  const smallBodiesOpen = panel === 'smallbodies';
+  const missionsOpen = panel === 'missions';
+  const planetLabOpen = panel === 'planetlab';
+  const atlasOpen = panel === 'atlas';
+  const setStationsOpen = openPanel('stations');
+  const setDsnOpen = openPanel('dsn');
+  const setAlignmentsOpen = openPanel('alignments');
+  const setSmallBodiesOpen = openPanel('smallbodies');
+  const setMissionsOpen = openPanel('missions');
+  const setPlanetLabOpen = openPanel('planetlab');
+  const setAtlasOpen = openPanel('atlas');
+
+  const flyToPlanetByName = (planetName: string) => {
+    const planet = PLANETS.find((p) => p.name.toLowerCase() === planetName.toLowerCase());
+    if (!planet) return;
+    onViewModeChange('solar');
+    onSelectBody({ kind: 'planet', planet });
+    onIsFocusedChange(true);
+  };
+
+  const flyToMoonByName = (planetName: string, moonName: string) => {
+    const planet = PLANETS.find((p) => p.name.toLowerCase() === planetName.toLowerCase());
+    const moon = planet?.moons.find((m) => m.name.toLowerCase() === moonName.toLowerCase());
+    if (!planet || !moon) {
+      if (planet) flyToPlanetByName(planet.name);
+      return;
+    }
+    onViewModeChange('solar');
+    onSelectBody({ kind: 'moon', planet, moon });
+    onIsFocusedChange(true);
+  };
   const setScrubberOpen = openPanel('scrubber');
   const setScaleOpen = openPanel('scale');
 
@@ -2062,14 +2326,14 @@ export function UIOverlay({
           replaces. The Tailwind classes stay as the value for the first frame,
           before the observer has reported. */}
       <div
-        className="hidden lg:flex flex-col justify-between h-full p-4 lg:p-6 pb-32 xl:pb-24"
+        className="hidden lg:flex flex-col justify-between h-full w-full max-w-[100vw] overflow-x-hidden p-3 xl:p-5 pb-32 xl:pb-24"
         style={
           railHeight
-            ? { paddingBottom: `calc(${railHeight}px + max(1rem, env(safe-area-inset-bottom)) + 0.75rem)` }
+            ? { paddingBottom: `calc(${Math.min(railHeight, 108)}px + max(1rem, env(safe-area-inset-bottom)) + 0.5rem)` }
             : undefined
         }
       >
-        <div className="flex flex-row justify-between items-start gap-4 w-full h-full min-h-0">
+        <div className="flex flex-row justify-between items-start gap-2.5 xl:gap-4 w-full min-w-0 h-full min-h-0">
 
           {/* ---- LEFT COLUMN ----
               Two cards splitting the column 46 / 54, top and bottom. The bottom
@@ -2097,7 +2361,7 @@ export function UIOverlay({
               holding at the bottom: on a 820 px-tall tablet window with the rail
               three rows deep, 46vh of top card left the filters ~100 px. Each card
               scrolls INSIDE itself, so neither can ever grow the column. */}
-          <div className="grid grid-rows-[46fr_54fr] gap-3 w-64 lg:w-72 shrink-0 h-full min-h-0 pointer-events-auto">
+          <div className={`grid ${viewMode === 'solar' ? 'grid-rows-[auto_1fr]' : 'grid-rows-[46fr_54fr]'} gap-3 w-[224px] xl:w-[272px] 2xl:w-[310px] shrink-0 h-full min-h-0 min-w-0 pointer-events-auto`}>
             {/* `self-start` in the solar view: the row is still 46 % (so the card
                 below it stays level with the detail card opposite), but a short
                 space-weather readout is not STRETCHED to fill it — it was one
@@ -2118,7 +2382,7 @@ export function UIOverlay({
               beneath that. Results drop from the search box downward over empty
               sky, so nothing below has to move while you type and neither the
               switcher nor the wordmark ever shifts. */}
-          <div className="flex flex-col items-center gap-2.5 w-full min-w-0 max-w-sm lg:max-w-md mx-auto pointer-events-auto">
+          <div className="flex flex-col items-center gap-2.5 flex-1 min-w-0 max-w-[340px] xl:max-w-[420px] mx-auto pointer-events-auto">
             <div className="flex items-center gap-3 max-w-full">
               <SiteWordmark className="text-base lg:text-lg" />
               <DonateButton compact />
@@ -2129,6 +2393,31 @@ export function UIOverlay({
               {searchResults && (
                 <div className="absolute top-full left-0 right-0 mt-2 z-20">{searchResults}</div>
               )}
+            </div>
+            {/* Live Mission Control Ticker & Quick Command Trigger */}
+            <div className="flex items-center justify-center gap-1.5 w-full">
+              {viewMode === 'earth' && issLiveTicker && issSatellite && (
+                <button
+                  onClick={() => trackSat(issSatellite)}
+                  title="Live ISS position — click to lock tracking camera"
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/55 hover:bg-blue-950/70 backdrop-blur-xl border border-cyan-400/25 hover:border-cyan-400/60 text-[9.5px] font-mono text-gray-200 transition-all cursor-pointer truncate max-w-[75%]"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse shrink-0 shadow-[0_0_8px_#22d3ee]" />
+                  <span className="text-cyan-300 font-bold shrink-0">ISS LIVE</span>
+                  <span className="truncate text-gray-300">over {issLiveTicker.region}</span>
+                  <span className="text-gray-500 hidden xl:inline shrink-0 tabular-nums">
+                    · {issLiveTicker.altKm.toFixed(0)} km
+                  </span>
+                </button>
+              )}
+              <button
+                onClick={() => setPaletteOpen(true)}
+                title="Open Mission Control Command Palette (Ctrl+K / Cmd+K)"
+                className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/55 hover:bg-white/10 backdrop-blur-xl border border-white/15 hover:border-cyan-400/50 text-[9.5px] font-mono font-bold text-gray-300 hover:text-white transition-all cursor-pointer shrink-0"
+              >
+                <Command className="w-2.5 h-2.5 text-cyan-400" />
+                <span>⌘K</span>
+              </button>
             </div>
           </div>
 
@@ -2141,12 +2430,12 @@ export function UIOverlay({
               opposite but gave it an internal scrollbar to pay for it. Row 2
               takes what is left, so the detail card still cannot fall off the
               bottom edge. */}
-          <div className="grid grid-rows-[auto_1fr] gap-3 w-80 lg:w-96 h-full min-h-0 shrink-0 pointer-events-auto">
-            <div className="bg-black/40 backdrop-blur-md p-3 lg:p-4 rounded-2xl border border-white/5 shadow-2xl glass-panel animate-fade-up">
+          <div className="grid grid-rows-[auto_1fr] gap-3 w-[280px] xl:w-[348px] 2xl:w-[400px] h-full min-h-0 min-w-0 shrink-0 pointer-events-auto">
+            <div className="bg-black/40 backdrop-blur-md p-2.5 xl:p-4 rounded-2xl border border-white/5 shadow-2xl glass-panel animate-fade-up min-w-0 overflow-hidden">
               {timePanel}
             </div>
             {hasSelection && (
-              <div className="w-full min-h-0">
+              <div className="w-full min-w-0 min-h-0 overflow-hidden">
                 <InfoCard
                   key={selectionKey}
                   selectedSat={selectedSat}
@@ -2165,6 +2454,9 @@ export function UIOverlay({
                   onCompare={() => setCompareOpen(true)}
                   locationPermission={location.permission}
                   onRequestLocation={location.request}
+                  catalog={fullCatalog}
+                  onSelectSat={trackSat}
+                  onSelectBody={(b) => { onSelectBody(b); onIsFocusedChange(true); }}
                   desktopMode={true}
                 />
               </div>
@@ -2399,6 +2691,161 @@ export function UIOverlay({
             </button>
           )}
 
+          {viewMode === 'earth' && (
+            <button
+              onClick={() => setStationsOpen(true)}
+              title="Crewed Space Stations Hub — ISS, Tiangong CSS & Lunar Gateway live telemetry (S)"
+              className={`flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-full backdrop-blur-xl border text-[10px] font-mono font-bold tracking-widest chip-btn shadow-2xl transition-colors ${
+                stationsOpen
+                  ? 'bg-sky-500/25 border-sky-400/60 text-sky-100'
+                  : 'bg-black/60 border-white/10 text-gray-300 hover:text-white hover:border-sky-400/50'
+              }`}
+            >
+              <Rocket className="w-3.5 h-3.5 text-sky-400" />
+              <span className="hidden sm:inline">STATIONS</span>
+            </button>
+          )}
+
+          <button
+            onClick={() => setDsnOpen(true)}
+            title="Global Ground Stations & NASA Deep Space Network Radar (D)"
+            className={`flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-full backdrop-blur-xl border text-[10px] font-mono font-bold tracking-widest chip-btn shadow-2xl transition-colors ${
+              dsnOpen
+                ? 'bg-cyan-500/25 border-cyan-400/60 text-cyan-100'
+                : 'bg-black/60 border-white/10 text-gray-300 hover:text-white hover:border-cyan-400/50'
+            }`}
+          >
+            <Radio className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="hidden sm:inline">GROUND NET</span>
+          </button>
+
+          {viewMode === 'solar' && (
+            <>
+              <button
+                onClick={() => setMissionsOpen(true)}
+                title="Interplanetary Mission & Launch Window Planner (Earth ↔ Mars, Jupiter, Saturn…)"
+                className={`flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-full backdrop-blur-xl border text-[10px] font-mono font-bold tracking-widest chip-btn shadow-2xl transition-colors ${
+                  missionsOpen
+                    ? 'bg-amber-500/25 border-amber-400/60 text-amber-100'
+                    : 'bg-black/60 border-white/10 text-gray-300 hover:text-white hover:border-amber-400/50'
+                }`}
+              >
+                <Rocket className="w-3.5 h-3.5 text-amber-400" />
+                <span className="hidden sm:inline">MISSIONS</span>
+              </button>
+
+              <button
+                onClick={() => setPlanetLabOpen(true)}
+                title="Planet Gravity, Weight, Cosmic Age & Atmosphere Simulator"
+                className={`flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-full backdrop-blur-xl border text-[10px] font-mono font-bold tracking-widest chip-btn shadow-2xl transition-colors ${
+                  planetLabOpen
+                    ? 'bg-cyan-500/25 border-cyan-400/60 text-cyan-100'
+                    : 'bg-black/60 border-white/10 text-gray-300 hover:text-white hover:border-cyan-400/50'
+                }`}
+              >
+                <Scale className="w-3.5 h-3.5 text-cyan-400" />
+                <span className="hidden sm:inline">PLANET LAB</span>
+              </button>
+
+              <button
+                onClick={() => setAtlasOpen(true)}
+                title="Deep Solar Atlas — Live Orrery, Ocean Moons & Dwarf Planets / Belts"
+                className={`flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-full backdrop-blur-xl border text-[10px] font-mono font-bold tracking-widest chip-btn shadow-2xl transition-colors ${
+                  atlasOpen
+                    ? 'bg-indigo-500/25 border-indigo-400/60 text-indigo-100'
+                    : 'bg-black/60 border-white/10 text-gray-300 hover:text-white hover:border-indigo-400/50'
+                }`}
+              >
+                <Globe2 className="w-3.5 h-3.5 text-indigo-400" />
+                <span className="hidden sm:inline">SOLAR ATLAS</span>
+              </button>
+
+              <button
+                onClick={() => setAlignmentsOpen(true)}
+                title="Planetary Alignments, Live Heliocentric Orrery & 2026-2030 Eclipses (A)"
+                className={`flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-full backdrop-blur-xl border text-[10px] font-mono font-bold tracking-widest chip-btn shadow-2xl transition-colors ${
+                  alignmentsOpen
+                    ? 'bg-amber-500/25 border-amber-400/60 text-amber-100'
+                    : 'bg-black/60 border-white/10 text-gray-300 hover:text-white hover:border-amber-400/50'
+                }`}
+              >
+                <Compass className="w-3.5 h-3.5 text-amber-400" />
+                <span className="hidden sm:inline">ALIGNMENTS</span>
+              </button>
+
+              <button
+                onClick={() => setSmallBodiesOpen(true)}
+                title="Near-Earth Asteroids (Apophis 2029), Great Comets & Dwarf Planets Observatory (N)"
+                className={`flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-full backdrop-blur-xl border text-[10px] font-mono font-bold tracking-widest chip-btn shadow-2xl transition-colors ${
+                  smallBodiesOpen
+                    ? 'bg-rose-500/25 border-rose-400/60 text-rose-100'
+                    : 'bg-black/60 border-white/10 text-gray-300 hover:text-white hover:border-rose-400/50'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 text-rose-400" />
+                <span className="hidden sm:inline">ASTEROIDS</span>
+              </button>
+            </>
+          )}
+
+          <button
+            onClick={() => setLabOpen(true)}
+            title="Orbital Mechanics Lab — Hohmann transfer & rocket Δv calculator (L)"
+            className={`flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-full backdrop-blur-xl border text-[10px] font-mono font-bold tracking-widest chip-btn shadow-2xl transition-colors ${
+              labOpen
+                ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                : 'bg-black/60 border-white/10 text-gray-300 hover:text-white hover:border-amber-400/40'
+            }`}
+          >
+            <Flame className="w-3.5 h-3.5 text-amber-400" />
+            <span className="hidden sm:inline">ORBIT LAB</span>
+          </button>
+
+          {viewMode === 'earth' && (
+            <button
+              onClick={() => setFleetsOpen(true)}
+              title="Constellation & Mega-Fleet Explorer — orbital shell scatter map (F)"
+              className={`flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-full backdrop-blur-xl border text-[10px] font-mono font-bold tracking-widest chip-btn shadow-2xl transition-colors ${
+                fleetsOpen
+                  ? 'bg-violet-500/20 border-violet-400/50 text-violet-200'
+                  : 'bg-black/60 border-white/10 text-gray-300 hover:text-white hover:border-violet-400/40'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 text-violet-400" />
+              <span className="hidden sm:inline">FLEETS</span>
+            </button>
+          )}
+
+          <button
+            onClick={() => setOpsOpen(true)}
+            title="Space Ops & NASA Deep Space Network (DSN) Live Hub (O)"
+            className={`flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-full backdrop-blur-xl border text-[10px] font-mono font-bold tracking-widest chip-btn shadow-2xl transition-colors ${
+              opsOpen
+                ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                : 'bg-black/60 border-white/10 text-gray-300 hover:text-white hover:border-emerald-400/40'
+            }`}
+          >
+            <Signal className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="hidden sm:inline">SPACE OPS</span>
+          </button>
+
+          <button
+            onClick={() => setPaletteOpen(true)}
+            title="Mission Control Command Palette (Ctrl+K / Cmd+K)"
+            className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-2 rounded-full bg-black/60 backdrop-blur-xl border border-cyan-400/25 text-[10px] font-mono font-bold tracking-widest text-cyan-200 hover:text-white hover:border-cyan-400/60 chip-btn shadow-2xl"
+          >
+            <Command className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="hidden sm:inline">CMD</span>
+          </button>
+
+          <button
+            onClick={() => setShortcutsOpen(true)}
+            title="Keyboard shortcuts (?)"
+            className="hidden sm:flex items-center gap-1 px-2.5 py-2 rounded-full bg-black/60 backdrop-blur-xl border border-white/10 text-[10px] font-mono font-bold text-gray-400 hover:text-white hover:border-white/30 chip-btn shadow-2xl"
+          >
+            <Keyboard className="w-3.5 h-3.5" />
+          </button>
+
           <button
             onClick={() => setKiosk(true)}
             title="Planetarium mode — hide everything but the scene"
@@ -2446,6 +2893,9 @@ export function UIOverlay({
             onCompare={() => setCompareOpen(true)}
             locationPermission={location.permission}
             onRequestLocation={location.request}
+            catalog={fullCatalog}
+            onSelectSat={trackSat}
+            onSelectBody={(b) => { onSelectBody(b); onIsFocusedChange(true); }}
             desktopMode={false}
           />
         </div>
@@ -2500,6 +2950,295 @@ export function UIOverlay({
           observer={location.coords}
           simulatedTimeRef={simulatedTimeRef}
           onClose={() => setSkyOpen(false)}
+        />
+      )}
+
+      {labOpen && (
+        <OrbitalLabPanel
+          selectedSatName={selectedSat?.name ?? null}
+          selectedSatAltKm={realtimeInfo?.altitude ?? null}
+          onClose={() => setLabOpen(false)}
+        />
+      )}
+
+      {fleetsOpen && (
+        <ConstellationPanel
+          satellites={fullCatalog}
+          onFilterCategory={(cat) => {
+            onViewModeChange('earth');
+            onSelectedCategoriesChange([cat]);
+            onSelectedBandsChange([]);
+          }}
+          onTrackSat={(sat) => {
+            onViewModeChange('earth');
+            trackSat(sat);
+          }}
+          onClose={() => setFleetsOpen(false)}
+        />
+      )}
+
+      {opsOpen && now && (
+        <SpaceOpsPanel
+          satellites={fullCatalog}
+          now={now}
+          onTrackEarthSat={(sat) => {
+            onViewModeChange('earth');
+            trackSat(sat);
+          }}
+          onJumpToProbe={(probe) => {
+            onViewModeChange('solar');
+            onSelectSolarSat(probe);
+            onIsFocusedChange(true);
+          }}
+          onClose={() => setOpsOpen(false)}
+        />
+      )}
+
+      {paletteOpen && (
+        <CommandPalette
+          satellites={fullCatalog}
+          actions={[
+            {
+              id: 'view-earth',
+              label: 'Switch to Earth Orbit View',
+              hint: 'Live 3D globe with real-time satellite catalog',
+              accent: '#38bdf8',
+              icon: Globe,
+              run: () => switchView('earth'),
+            },
+            {
+              id: 'view-solar',
+              label: 'Switch to Solar System View',
+              hint: 'Planets, moons, interiors & deep-space probes',
+              accent: '#f59e0b',
+              icon: Orbit,
+              run: () => switchView('solar'),
+            },
+            {
+              id: 'stations',
+              label: 'Open Crewed Space Stations Hub (ISS · Tiangong · Gateway)',
+              hint: 'Live SGP4 telemetry, docked vehicles, modules & ECLSS life support',
+              shortcut: 'S',
+              accent: '#38bdf8',
+              icon: Rocket,
+              run: () => setStationsOpen(true),
+            },
+            {
+              id: 'dsn',
+              label: 'Open Global Ground Stations & NASA DSN Radar',
+              hint: 'Live antenna line-of-sight, RTT & Deep Space Network light-time links',
+              shortcut: 'D',
+              accent: '#22d3ee',
+              icon: Radio,
+              run: () => setDsnOpen(true),
+            },
+            {
+              id: 'alignments',
+              label: 'Open Planetary Alignments, Orrery & Eclipse Calendar',
+              hint: 'Live Earth-to-planet distances, oppositions & 2026-2030 1-click Time Jump',
+              shortcut: 'A',
+              accent: '#f59e0b',
+              icon: Orbit,
+              run: () => setAlignmentsOpen(true),
+            },
+            {
+              id: 'smallbodies',
+              label: 'Open Asteroids, Comets & Dwarf Planets Observatory',
+              hint: 'Apophis 2029 flyby, Pluto, Ceres, Halley, Bennu, Psyche & Oumuamua',
+              shortcut: 'N',
+              accent: '#f43f5e',
+              icon: Sparkles,
+              run: () => setSmallBodiesOpen(true),
+            },
+            {
+              id: 'missions',
+              label: 'Open Interplanetary Mission Planner',
+              hint: 'Hohmann transfer orbits, live AU distances & launch windows',
+              accent: '#fbbf24',
+              icon: Rocket,
+              run: () => setMissionsOpen(true),
+            },
+            {
+              id: 'planetlab',
+              label: 'Open Planet Weight, Age & Atmosphere Lab',
+              hint: 'Compare gravity, your cosmic weight/age, and planet atmospheres',
+              accent: '#38bdf8',
+              icon: Scale,
+              run: () => setPlanetLabOpen(true),
+            },
+            {
+              id: 'atlas',
+              label: 'Open Deep Solar System Atlas & Live Orrery',
+              hint: 'Closest planet today, ocean moons (Europa/Titan/Enceladus) & Kuiper/Oort belts',
+              accent: '#818cf8',
+              icon: Globe2,
+              run: () => setAtlasOpen(true),
+            },
+            {
+              id: 'lab',
+              label: 'Open Orbital Mechanics Lab',
+              hint: 'Hohmann transfer, Δv & rocket propellant sandbox',
+              shortcut: 'L',
+              accent: '#fb923c',
+              icon: Flame,
+              run: () => setLabOpen(true),
+            },
+            {
+              id: 'fleets',
+              label: 'Open Constellation & Mega-Fleet Explorer',
+              hint: 'Altitude-vs-inclination orbital shell scatter map',
+              shortcut: 'F',
+              accent: '#a78bfa',
+              icon: Layers,
+              run: () => setFleetsOpen(true),
+            },
+            {
+              id: 'ops',
+              label: 'Open Space Ops & NASA DSN Hub',
+              hint: 'Live ISS/Tiangong outposts & Goldstone/Madrid/Canberra dishes',
+              shortcut: 'O',
+              accent: '#34d399',
+              icon: Signal,
+              run: () => setOpsOpen(true),
+            },
+            {
+              id: 'dashboard',
+              label: 'Open Space Situational Dashboard',
+              hint: 'Population breakdown, shells, debris & owners',
+              accent: '#818cf8',
+              icon: Activity,
+              run: () => setDashboardOpen(true),
+            },
+            {
+              id: 'sky',
+              label: 'Open My Sky Live Chart',
+              hint: 'See what satellites are passing above you right now',
+              accent: '#60a5fa',
+              icon: Telescope,
+              run: () => setSkyOpen(true),
+            },
+            {
+              id: 'briefing',
+              label: "Open Today's Space Briefing",
+              hint: 'Daily orbital summary and highlights',
+              accent: '#38bdf8',
+              icon: Newspaper,
+              run: () => setBriefingOpen(true),
+            },
+            {
+              id: 'compare',
+              label: 'Compare Two Satellites',
+              hint: 'Side-by-side orbital telemetry comparison',
+              accent: '#94a3b8',
+              icon: Columns2,
+              run: () => setCompareOpen(true),
+            },
+            {
+              id: 'tour',
+              label: 'Start Cinematic Solar System Tour',
+              hint: 'Guided camera flight from the Sun to Neptune',
+              accent: '#fbbf24',
+              icon: Film,
+              run: () => onStartTour(),
+            },
+            {
+              id: 'kiosk',
+              label: 'Enter Planetarium Kiosk Mode',
+              hint: 'Hide all chrome for pure 3D space immersion',
+              shortcut: 'K',
+              accent: '#e2e8f0',
+              icon: Maximize2,
+              run: () => setKiosk(true),
+            },
+          ] as PaletteAction[]}
+          onSelectSat={(sat) => {
+            onViewModeChange('earth');
+            trackSat(sat);
+          }}
+          onSelectBody={(body) => {
+            onViewModeChange('solar');
+            onSelectBody(body);
+            onIsFocusedChange(true);
+          }}
+          onSelectProbe={(probe) => {
+            onViewModeChange('solar');
+            onSelectSolarSat(probe);
+            onIsFocusedChange(true);
+          }}
+          onClose={() => setPaletteOpen(false)}
+        />
+      )}
+
+      {shortcutsOpen && (
+        <ShortcutsModal onClose={() => setShortcutsOpen(false)} />
+      )}
+
+      {stationsOpen && (
+        <SpaceStationsPanel
+          satellites={satellites}
+          simulatedTimeRef={simulatedTimeRef}
+          onSelectSat={(sat) => {
+            onViewModeChange('earth');
+            trackSat(sat);
+          }}
+          onClose={() => setStationsOpen(false)}
+        />
+      )}
+
+      {dsnOpen && (
+        <GroundStationsPanel
+          satellites={satellites}
+          selectedSat={selectedSat}
+          simulatedTimeRef={simulatedTimeRef}
+          onSelectSat={(sat) => {
+            onViewModeChange('earth');
+            trackSat(sat);
+          }}
+          onJumpToSolar={() => switchView('solar')}
+          onClose={() => setDsnOpen(false)}
+        />
+      )}
+
+      {alignmentsOpen && (
+        <PlanetaryEventsPanel
+          simulatedTimeRef={simulatedTimeRef}
+          onJumpToDateAndBody={(date, body) => {
+            onViewModeChange('solar');
+            onSetSimulatedTime(date);
+            if (body) {
+              onSelectBody(body);
+              onIsFocusedChange(true);
+            }
+          }}
+          onClose={() => setAlignmentsOpen(false)}
+        />
+      )}
+
+      {smallBodiesOpen && (
+        <SmallBodiesPanel onClose={() => setSmallBodiesOpen(false)} />
+      )}
+
+      {missionsOpen && now && (
+        <SolarMissionPlanner
+          now={now}
+          onFlyToPlanet={flyToPlanetByName}
+          onClose={() => setMissionsOpen(false)}
+        />
+      )}
+
+      {planetLabOpen && (
+        <PlanetComparePanel
+          onFlyToPlanet={flyToPlanetByName}
+          onClose={() => setPlanetLabOpen(false)}
+        />
+      )}
+
+      {atlasOpen && now && (
+        <SolarAtlasPanel
+          now={now}
+          onFlyToPlanet={flyToPlanetByName}
+          onFlyToMoon={flyToMoonByName}
+          onClose={() => setAtlasOpen(false)}
         />
       )}
 

@@ -338,3 +338,58 @@ body.scene-labels-hidden .scene-label {
   }
 }
 
+
+
+/* PIMX_RESPONSIVE_300_TO_4K: rock-solid responsiveness from 300px phones to 4K+ monitors */
+html, body {
+  max-width: 100vw;
+  overflow-x: clip;
+}
+
+@media (max-width: 360px) {
+  .chip-btn {
+    padding-left: 0.45rem !important;
+    padding-right: 0.45rem !important;
+    font-size: 9px !important;
+  }
+  .glass-panel {
+    border-radius: 1rem !important;
+  }
+}
+
+@media (min-width: 2200px) {
+  html {
+    font-size: 17px;
+  }
+}
+
+
+/* PIMX_GLOBAL_SCROLLBAR: sleek dark aerospace scrollbar across EVERY scrollable panel */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(56, 189, 248, 0.30) rgba(5, 9, 20, 0.35);
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: rgba(4, 8, 18, 0.45);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.38), rgba(139, 92, 246, 0.38));
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.65), rgba(139, 92, 246, 0.65));
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}

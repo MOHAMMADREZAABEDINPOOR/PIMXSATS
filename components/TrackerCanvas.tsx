@@ -277,14 +277,14 @@ const EARTH_FOCUS_MIN_CAM_DIST = 1.03;
 // Solar view: minimum camera clearance as a multiple of a planet's radius.
 // Browsing keeps a wide berth (Saturn's rings); satellite tracking hugs the
 // surface, since the Earth swarm sits at 1.02× the planet radius and up.
-const PLANET_CLEARANCE = 1.3;
+const PLANET_CLEARANCE = 1.48;
 const PLANET_CLEARANCE_TRACKING = 1.02;
 // The body you deliberately flew to is the one body you're allowed to get close
 // to. Browsing keeps 1.3× so you never blunder into a planet you weren't
 // looking at; GO TO PLANET is a request to inspect the surface, so the focused
 // body drops to a hair above it. Without this the generic 1.3× berth and the
 // focus guard both fired on the same planet and zoom died well short of it.
-const BODY_CLEARANCE_FOCUS = 1.05;
+const BODY_CLEARANCE_FOCUS = 1.24;
 // The Earth-view Moon (see MoonNodeEarth) is a solid body the browsing camera
 // must not pass through. Its orbit radius and body radius live here so the
 // collision guard and the render node cannot drift apart.
@@ -1562,6 +1562,7 @@ export function TrackerCanvas({
               simulatedTimeRef={simulatedTimeRef}
               showClouds={earthSettings.showClouds}
               showAtmosphere={earthSettings.showAtmosphere}
+              showAuroras={earthSettings.showAuroras ?? true}
               showNightLights={earthSettings.showNightLights}
               enableMovement={earthSettings.enableMovement}
             />
